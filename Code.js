@@ -149,6 +149,11 @@ if (!provided || provided !== WORKER_SECRET) {
 
 // ---- routing after passing the single check ----
 if (isEdgeCall) {
+  if (body.act === 'checkin_rent_notice') {
+    return ContentService
+      .createTextOutput(JSON.stringify(_checkinRentNotice_(body.roomId, body.lineUserId)))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
   if (body.act === 'moveout') {
     const ok = handleMoveoutFromWorker_(body);
     return ContentService
@@ -1022,6 +1027,53 @@ function _sheetTimeToText_(value, displayValue) {
   const m = d.match(/^(\d{1,2}):(\d{2})/);
   if (m) return `${('0' + m[1]).slice(-2)}:${m[2]}`;
   return String(value || '').trim();
+}
+
+// วันคิดค่าเช่าบนการ์ดเริ่มเช็คอิน ต้องตรงกับการจองที่ยังยืนยันอยู่
+function _checkinRentNotice_(roomId, lineUserId) {
+  try {
+    const norm = value => String(value || '').trim().toUpperCase();
+    const room = norm(roomId);
+    const user = String(lineUserId || '').trim();
+    if (!room) return { ok: false };
+    const ss = SpreadsheetApp.openById(MM_V2_SPREADSHEET_ID);
+    const tz = ss.getSpreadsheetTimeZone();
+    const isoDate = value => {
+      const iso = _sheetDateToIso_(value, tz);
+      return iso && _isoAddDays_(iso, 0) === iso ? iso : '';
+    };
+    const bookingKey = value => norm(value).replace(/^#/, '');
+    const bookings = ss.getSheetByName(MM_V2_RESERVATIONS_SHEET).getDataRange().getValues();
+    const [roomCol, statusCol, userCol, idCol, moveInCol] =
+      ['RoomID', 'Status', 'LineUserId', 'ReservationID', 'ConfirmedMoveIn'].map(name => colEq_(bookings[0], name));
+    if ([roomCol, statusCol, userCol, idCol, moveInCol].includes(-1)) return { ok: false };
+    const confirmed = bookings.slice(1).filter(row => norm(row[roomCol]) === room && norm(row[statusCol]) === 'CONFIRMED');
+    const own = user ? confirmed.filter(row => String(row[userCol] || '').trim() === user) : [];
+    const candidates = own.length ? own : confirmed;
+    if (candidates.length !== 1) return { ok: false };
+    const reservationId = bookingKey(candidates[0][idCol]);
+    const moveIn = isoDate(candidates[0][moveInCol]);
+    if (!reservationId || !moveIn) return { ok: false };
+
+    const changes = ss.getSheetByName(CHECKIN_CHANGE_LOG_SHEET).getDataRange().getValues();
+    const [changeRoom, changeId, result, from, to, start] =
+      ['RoomID', 'ReservationID', 'Result', 'FromDate', 'ToDate', 'RentStartDate'].map(name => colEq_(changes[0], name));
+    if ([changeRoom, changeId, result, from, to, start].includes(-1)) return { ok: false };
+    const accepted = changes.slice(1).filter(row => norm(row[changeRoom]) === room &&
+      bookingKey(row[changeId]) === reservationId && norm(row[result]) === 'CHANGED');
+    if (!accepted.length) return { ok: true, change: null };
+    if (accepted.length !== 1) return { ok: false };
+    const row = accepted[0];
+    const fromDate = isoDate(row[from]);
+    const toDate = isoDate(row[to]);
+    const rentStart = isoDate(row[start]);
+    if (!fromDate || toDate !== moveIn || fromDate === toDate ||
+        rentStart !== (fromDate < toDate ? fromDate : toDate)) return { ok: false };
+    return { ok: true, change: { moveIn, rentStart } };
+  } catch (err) {
+    console.warn('_checkinRentNotice_: lookup failed');
+    return { ok: false };
+  }
 }
 
 function _readV2ReservationCheckinState_(opts) {
