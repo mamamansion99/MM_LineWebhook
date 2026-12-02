@@ -129,6 +129,13 @@ const secretFromHeader = headers['X-Worker-Secret'] || headers['x-worker-secret'
 const secretFromBody   = body.workerSecret || body.secret || '';
 const provided         = String(secretFromHeader || secretFromBody || '');
 
+// Mama Jarvis (owner's iPhone via n8n) has its own key, separate from the worker secret.
+if (body.act === 'jarvis_checkin') {
+  return ContentService
+    .createTextOutput(JSON.stringify(_jarvisCheckin_(body)))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
 const isEdgeCall = !!body.act;           // our Worker’s direct calls (e.g. moveout)
 const isEvents   = Array.isArray(body.events); // Worker forward of LINE events
 
@@ -984,6 +991,76 @@ function _applyCheckinPick_(ctx) {
   }
 
   return true;
+}
+
+/*************** เจ้าของเปลี่ยนวันเช็คอินผ่าน Mama Jarvis ***************/
+// เจ้าของข้ามกติกาลูกค้า (1 ครั้ง / ล็อก 7 วัน) ได้ บันทึก Result=OWNER_CHANGE จึงไม่กินสิทธิ์ของลูกค้า
+// ไม่ส่งข้อความหาผู้เช่า แจ้งเฉพาะกลุ่มเจ้าหน้าที่
+const JARVIS_KEY_SHA256 = 'cfdcb5175d25dbf4d1dc641fed743b5a1c031ba7ebcea57f5882dec972bf135e';
+
+function _jarvisCheckin_(body) {
+  const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(body.jarvisKey || ''), Utilities.Charset.UTF_8)
+    .map(b => ('0' + (b & 255).toString(16)).slice(-2)).join('');
+  if (digest !== JARVIS_KEY_SHA256) return { ok: false, error: 'forbidden' };
+
+  const roomId = String(body.roomId || '').trim().toUpperCase();
+  const dateText = String(body.date || '').trim();
+  if (!/^[AB]\d{3}$/.test(roomId)) return { ok: false, error: 'ไม่รู้จักห้อง ' + (body.roomId || '') };
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateText) || _isoAddDays_(dateText, 0) !== dateText) return { ok: false, error: 'วันที่ไม่ถูกต้อง' };
+
+  const ss = SpreadsheetApp.openById(MM_V2_SPREADSHEET_ID);
+  const tz = ss.getSpreadsheetTimeZone();
+  const range = ss.getSheetByName(MM_V2_RESERVATIONS_SHEET).getDataRange();
+  const values = range.getValues();
+  const display = range.getDisplayValues();
+  const H = values[0];
+  const col = name => colEq_(H, name);
+  const [cRoom, cStatus, cId, cUser, cDate, cTime, cName] =
+    ['RoomID', 'Status', 'ReservationID', 'LineUserId', 'ConfirmedMoveIn', 'ConfirmedMoveInTime', 'CustomerName'].map(col);
+  if ([cRoom, cStatus, cId, cDate].includes(-1)) return { ok: false, error: 'หาคอลัมน์ใน Reservations ไม่ครบ' };
+  const rows = [];
+  for (let i = 1; i < values.length; i++) {
+    if (String(values[i][cRoom] || '').trim().toUpperCase() === roomId &&
+        String(values[i][cStatus] || '').trim().toUpperCase() === 'CONFIRMED') rows.push(i);
+  }
+  if (!rows.length) return { ok: false, error: `ห้อง ${roomId} ไม่มีการจองที่ยืนยันแล้ว` };
+  if (rows.length > 1) return { ok: false, error: `ห้อง ${roomId} มีการจองยืนยันอยู่ ${rows.length} ใบ ต้องแก้ในชีทเอง` };
+  const r = rows[0];
+  const reservationId = String(values[r][cId] || '').trim();
+  const userId = cUser >= 0 ? String(values[r][cUser] || '').trim() : '';
+  const fromDate = _sheetDateToIso_(values[r][cDate], tz);
+  const fromTime = cTime >= 0 ? _sheetTimeToText_(values[r][cTime], display[r][cTime]) : '';
+  const name = cName >= 0 ? String(values[r][cName] || '').trim() : '';
+  let timeText = String(body.time || '').trim() || fromTime || '14:00';
+  const tm = timeText.match(/^(\d{1,2}):(\d{2})$/);
+  if (!tm || Number(tm[1]) > 23 || Number(tm[2]) > 59) return { ok: false, error: 'เวลาไม่ถูกต้อง' };
+  timeText = ('0' + tm[1]).slice(-2) + ':' + tm[2];
+  const rentStart = fromDate && dateText > fromDate ? fromDate : dateText;
+  const plan = { ok: true, roomId, reservationId, name, fromDate, fromTime, toDate: dateText, toTime: timeText, rentStart };
+  if (body.dryRun) return plan;
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const [y, m, d] = dateText.split('-').map(Number);
+    const dateOnly = new Date(y, m - 1, d);
+    const v2 = _updateV2ReservationCheckin_({ roomId, userId, reservationId, dateOnly, dateText, timeText });
+    if (!v2.ok) return { ok: false, error: 'บันทึก Reservations ไม่สำเร็จ (' + v2.reason + ')' };
+    const rooms = _updateRoomCheckinSelection_(roomId, { dateOnly, timeText });
+    const cal = _createCheckinCalendarEvent_(roomId, dateOnly, timeText, rooms.ok ? rooms.prevEventId : '', { reservationId, userId });
+    if (cal && cal.ok && cal.eventId && rooms.ok) _saveRoomCheckinEventId_(rooms.row, cal.eventId);
+    _logCheckinChange_({ reservationId, currentDate: fromDate, currentTime: fromTime },
+      { roomId, userId, reservationId, toDate: dateText, toTime: timeText, rentStart, result: 'OWNER_CHANGE', note: 'สั่งผ่าน Mama Jarvis' });
+    _notifyStaffCheckinChange_([
+      `🔁 ห้อง ${roomId} เปลี่ยนวันเช็คอิน (คุณมาสั่ง)`,
+      `${fromDate ? _isoToThai_(fromDate) + ' ' + fromTime : '(ยังไม่มีวัน)'} → ${_isoToThai_(dateText)} ${timeText}`.trim(),
+      `💰 คิดค่าเช่าตั้งแต่ ${_isoToThai_(rentStart)}`
+    ].join('\n'));
+    plan.calendar = !!(cal && cal.ok);
+    return plan;
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 /*************** กติกาเปลี่ยนวันเช็คอิน ***************/
