@@ -1137,7 +1137,7 @@ function _checkinRentNotice_(roomId, lineUserId) {
       ['RoomID', 'ReservationID', 'Result', 'FromDate', 'ToDate', 'RentStartDate'].map(name => colEq_(changes[0], name));
     if ([changeRoom, changeId, result, from, to, start].includes(-1)) return { ok: false };
     const accepted = changes.slice(1).filter(row => norm(row[changeRoom]) === room &&
-      bookingKey(row[changeId]) === reservationId && norm(row[result]) === 'CHANGED');
+      bookingKey(row[changeId]) === reservationId && ['CHANGED', 'OWNER_CHANGE'].includes(norm(row[result])));
     if (!accepted.length) return { ok: true, change: null };
     if (accepted.length !== 1) return { ok: false };
     const row = accepted[0];
