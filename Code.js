@@ -130,8 +130,9 @@ const secretFromBody   = body.workerSecret || body.secret || '';
 const provided         = String(secretFromHeader || secretFromBody || '');
 
 // Mama Jarvis (owner's iPhone via n8n) has its own key, separate from the worker secret.
-if (body.act === 'jarvis_checkin' || body.act === 'jarvis_room_open') {
-  const out = body.act === 'jarvis_checkin' ? _jarvisCheckin_(body) : _jarvisRoomOpen_(body);
+if (body.act === 'jarvis_checkin' || body.act === 'jarvis_room_open' || body.act === 'jarvis_read') {
+  const out = body.act === 'jarvis_checkin' ? _jarvisCheckin_(body)
+    : body.act === 'jarvis_room_open' ? _jarvisRoomOpen_(body) : _jarvisRead_(body);
   return ContentService
     .createTextOutput(JSON.stringify(out))
     .setMimeType(ContentService.MimeType.JSON);
@@ -1015,6 +1016,86 @@ function _jarvisKeyOk_(body) {
   const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(body.jarvisKey || ''), Utilities.Charset.UTF_8)
     .map(b => ('0' + (b & 255).toString(16)).slice(-2)).join('');
   return digest === JARVIS_KEY_SHA256;
+}
+
+// Owner-only read gateway for Mama Jarvis.  This action never calls setValue,
+// appendRow, or other write APIs; each result is deliberately small enough for
+// a spoken answer and carries its source and Bangkok check time.
+function _jarvisRead_(body) {
+  if (!_jarvisKeyOk_(body)) return { ok: false, error: 'forbidden' };
+  const tool = String(body.tool || '');
+  const args = body.args && typeof body.args === 'object' ? body.args : {};
+  const checkedAt = Utilities.formatDate(new Date(), 'Asia/Bangkok', "yyyy-MM-dd'T'HH:mm:ssXXX");
+  const cap = (rows, warning) => ({ ok: true, tool, source: _jarvisReadSource_(tool), checkedAt,
+    totalCount: rows.length, data: rows.slice(0, 50), ...(rows.length > 50 ? {truncated: true} : {}), ...(warning ? {warning} : {}) });
+  const norm = v => String(v || '').trim().toUpperCase();
+  const room = norm(args.room);
+  const table = (id, name) => { const sh = SpreadsheetApp.openById(id).getSheetByName(name); if (!sh) throw new Error('ไม่พบแท็บ ' + name); const v = sh.getDataRange().getValues(); return {h:v[0], r:v.slice(1)}; };
+  const objects = t => t.r.map(r => t.h.reduce((o, h, i) => { if (h) o[h] = r[i]; return o; }, {}));
+  const pick = (o, names) => names.reduce((v, n) => v === undefined ? o[n] : v, undefined);
+  try {
+    if (tool === 'room.lookup') {
+      if (!/^[AB]\d{3}$/.test(room)) return {ok:false, tool, error:'ต้องระบุเลขห้อง'};
+      const rooms = objects(table(MM_V2_SPREADSHEET_ID, 'Rooms')).filter(x => norm(x.RoomID) === room)
+        .map(x => ({room:x.RoomID, status:x.Status || '', statusNote:x.StatusNote || '', baseRentTHB:x.BaseRentTHB || '', availableFrom:x.AvailableFrom || ''}));
+      const bookings = objects(table(MM_V2_SPREADSHEET_ID, MM_V2_RESERVATIONS_SHEET)).filter(x => norm(x.RoomID) === room && ['CONFIRMED','HOLD'].includes(norm(x.Status)))
+        .map(x => ({reservationId:x.ReservationID || '', status:x.Status || '', moveIn:x.ConfirmedMoveIn || x.DesiredMoveInDate || '', name:x.CustomerName || ''}));
+      return cap(rooms.concat(bookings.map(x => ({booking:x}))));
+    }
+    if (tool === 'tenant.current') {
+      if (!/^[AB]\d{3}$/.test(room)) return {ok:false, tool, error:'ต้องระบุเลขห้อง'};
+      const people = objects(table(MM_V2_SPREADSHEET_ID, 'People'));
+      const rows = objects(table(MM_V2_SPREADSHEET_ID, 'Leases')).filter(x => norm(x.RoomID) === room && norm(x.Status) === 'ACTIVE').map(x => {
+        const p = people.find(y => String(y.PersonID || '') === String(x.PersonID || '')) || {};
+        return {room:x.RoomID, leaseId:x.LeaseID || '', name:p.FullName || '', phone:p.Phone || '', startDate:x.StartDate || '', endDate:x.EndDate || ''};
+      });
+      return cap(rows, rows.length > 1 ? 'พบสัญญา ACTIVE มากกว่า 1 แถว' : '');
+    }
+    if (tool === 'bill.current') {
+      const bills = objects(table(REVENUE_SHEET_ID, 'Horga_Bills'));
+      const filtered = room ? bills.filter(x => norm(x.Room) === room) : bills.filter(x => norm(x.Status) === 'UNPAID');
+      const latest = room ? filtered.sort((a,b) => String(b.Month || '').localeCompare(String(a.Month || ''))).slice(0,1) : filtered;
+      const rows = latest.map(x => ({room:x.Room || '', month:x.Month || '', amountDue:x.AmountDue || 0, status:x.Status || '', lateFee:x.LateFee || 0, dueDate:x.DueDate || ''}));
+      const total = rows.reduce((n, x) => n + Number(x.amountDue || 0), 0);
+      return {...cap(rows), totalUnpaid: room ? undefined : total};
+    }
+    if (tool === 'booking.lookup') {
+      const date = String(args.date || '').trim();
+      const bookings = objects(table(MM_V2_SPREADSHEET_ID, MM_V2_RESERVATIONS_SHEET)).filter(x => {
+        if (room && norm(x.RoomID) !== room) return false;
+        if (date && String(x.ConfirmedMoveIn || x.DesiredMoveInDate || '').slice(0,10) !== date) return false;
+        return ['CONFIRMED','HOLD'].includes(norm(x.Status));
+      }).map(x => ({room:x.RoomID || '', status:x.Status || '', moveIn:x.ConfirmedMoveIn || x.DesiredMoveInDate || '', name:x.CustomerName || ''}));
+      const notices = objects(table('1n1fh3v5rDSIFWwjuXOHZ5fmE5TIaaWQmiSWF-UGekfA', 'MoveOut_Notices')).filter(x => (!room || norm(x.RoomId) === room) && (!date || String(x.MoveOutDate || '').slice(0,10) === date))
+        .map(x => ({moveOutRoom:x.RoomId || '', moveOutDate:x.MoveOutDate || '', status:x.Status || '', reason:x.Reason || ''}));
+      return cap(bookings.concat(notices));
+    }
+    if (tool === 'finance.month') {
+      const ym = String(args.ym || '').trim(); if (!/^\d{4}-\d{2}$/.test(ym)) return {ok:false, tool, error:'ต้องระบุเดือน YYYY-MM'};
+      const revenue = objects(table(REVENUE_SHEET_ID, 'Revenue_Normalized')).filter(x => String(x.YM || '') === ym && String(x.ImpactType || '').toUpperCase() === 'REVENUE' && String(x.IncludeInDashboard || '').toUpperCase() !== 'FALSE');
+      const expense = objects(table(REVENUE_SHEET_ID, 'Expense_Ledger')).filter(x => String(x.YM || '') === ym && !['TRANSFER','INVESTMENT'].includes(norm(x.Category)));
+      const sum = rows => rows.reduce((n,x) => n + Number(String(x.Amount || 0).replace(/[^0-9.-]/g,'' ) || 0), 0);
+      const by = (rows, key) => rows.reduce((o,x) => { const k=String(x[key] || 'อื่น ๆ'); o[k]=(o[k]||0)+Number(String(x.Amount || 0).replace(/[^0-9.-]/g,'')||0); return o; }, {});
+      return {ok:true, tool, source:_jarvisReadSource_(tool), checkedAt, data:{ym, revenueTotal:sum(revenue), expenseTotal:sum(expense), revenueByCategory:by(revenue,'RevenueGroup'), expenseByCategory:by(expense,'Category')}};
+    }
+    if (tool === 'maintenance.open') {
+      const open = s => !['DONE','MERGED','CLOSED','CANCELLED'].includes(norm(s));
+      const tasks = objects(table('1OFRzgqulnc2SgqyN83jqEEa_6XHNursoCRUy2_mHjE0', 'Staff_Tasks')).filter(x => open(x.Status) && (!room || String(x.Room || '').toUpperCase().includes(room))).map(x => ({type:'staff', no:x.No || '', room:x.Room || '', detail:x.Detail || '', status:x.Status || ''}));
+      const repairs = objects(table('1OFRzgqulnc2SgqyN83jqEEa_6XHNursoCRUy2_mHjE0', 'Repairs')).filter(x => open(x.Status) && (!room || norm(x.RoomID) === room)).map(x => ({type:'repair', id:x.TicketID || '', room:x.RoomID || '', detail:x.Description || '', status:x.Status || ''}));
+      return cap(tasks.concat(repairs));
+    }
+    if (tool === 'policy.lookup') {
+      const q = String(args.topic || '').trim().toLowerCase();
+      const terms = [q, q.replace(/^ค่า/, '')].filter(Boolean);
+      const rows = objects(table('1Jns8JUsnU8M1hpTo2IxbWwg4hcIGoLXO86z_60Ocj08', 'AI_Config')).filter(x => !terms.length || terms.some(term => (String(x.Topic || x[''] || '') + ' ' + Object.values(x).join(' ')).toLowerCase().includes(term))).map(x => ({topic:pick(x,['Topic','หัวข้อ','A']) || Object.values(x)[0] || '', policy:pick(x,['Policy','คำตอบ','B']) || Object.values(x)[1] || ''}));
+      return cap(rows);
+    }
+    return {ok:false, tool, error:'ไม่รู้จักเครื่องมือ'};
+  } catch (err) { return {ok:false, tool, error:String(err && err.message || err)}; }
+}
+
+function _jarvisReadSource_(tool) {
+  return ({'room.lookup':'MM_V2!Rooms, Reservations','tenant.current':'MM_V2!Leases, People','bill.current':'Revenue Master!Horga_Bills','booking.lookup':'MM_V2!Reservations, CheckOut!MoveOut_Notices','finance.month':'Revenue Master!Revenue_Normalized, Expense_Ledger','maintenance.open':'Management!Staff_Tasks, Repairs','policy.lookup':'LINE_CHAT_LOGS!AI_Config'})[tool] || '';
 }
 
 // เปิดห้องบนเว็บจอง: เว็บ (website-backend computeRoomStatus_) ซ่อนห้องเมื่อ Rooms.Status = OWNER_LOCK/RESERVED/NOTIFY
