@@ -130,9 +130,10 @@ const secretFromBody   = body.workerSecret || body.secret || '';
 const provided         = String(secretFromHeader || secretFromBody || '');
 
 // Mama Jarvis (owner's iPhone via n8n) has its own key, separate from the worker secret.
-if (body.act === 'jarvis_checkin') {
+if (body.act === 'jarvis_checkin' || body.act === 'jarvis_room_open') {
+  const out = body.act === 'jarvis_checkin' ? _jarvisCheckin_(body) : _jarvisRoomOpen_(body);
   return ContentService
-    .createTextOutput(JSON.stringify(_jarvisCheckin_(body)))
+    .createTextOutput(JSON.stringify(out))
     .setMimeType(ContentService.MimeType.JSON);
 }
 
@@ -1010,10 +1011,81 @@ function _applyCheckinPick_(ctx) {
 // ไม่ส่งข้อความหาผู้เช่า แจ้งเฉพาะกลุ่มเจ้าหน้าที่
 const JARVIS_KEY_SHA256 = 'cfdcb5175d25dbf4d1dc641fed743b5a1c031ba7ebcea57f5882dec972bf135e';
 
-function _jarvisCheckin_(body) {
+function _jarvisKeyOk_(body) {
   const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(body.jarvisKey || ''), Utilities.Charset.UTF_8)
     .map(b => ('0' + (b & 255).toString(16)).slice(-2)).join('');
-  if (digest !== JARVIS_KEY_SHA256) return { ok: false, error: 'forbidden' };
+  return digest === JARVIS_KEY_SHA256;
+}
+
+// เปิดห้องบนเว็บจอง: เว็บ (website-backend computeRoomStatus_) ซ่อนห้องเมื่อ Rooms.Status = OWNER_LOCK/RESERVED/NOTIFY
+// และโชว์ "ใกล้ว่าง" จาก Leases.AvailableFrom ของสัญญาล่าสุดที่จบแล้วเมื่อวันนั้นยังไม่ถึง
+function _jarvisRoomOpen_(body) {
+  if (!_jarvisKeyOk_(body)) return { ok: false, error: 'forbidden' };
+  const roomId = String(body.roomId || '').trim().toUpperCase();
+  const dateText = String(body.date || '').trim();
+  if (!/^[AB]\d{3}$/.test(roomId)) return { ok: false, error: 'ไม่รู้จักห้อง ' + (body.roomId || '') };
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateText) || _isoAddDays_(dateText, 0) !== dateText) return { ok: false, error: 'วันที่ไม่ถูกต้อง' };
+  const today = _todayIsoBangkok_();
+  const future = dateText > today;
+
+  const ss = SpreadsheetApp.openById(MM_V2_SPREADSHEET_ID);
+  const tz = ss.getSpreadsheetTimeZone();
+  const table = name => { const sh = ss.getSheetByName(name); return { sh, v: sh.getDataRange().getValues() }; };
+  const norm = x => String(x || '').trim().toUpperCase();
+
+  const rooms = table('Rooms');
+  const rc = n => colEq_(rooms.v[0], n);
+  const rRow = rooms.v.findIndex((r, i) => i > 0 && norm(r[rc('RoomID')]) === roomId);
+  if (rRow < 0) return { ok: false, error: 'ไม่พบห้อง ' + roomId + ' ในแท็บ Rooms' };
+  const oldStatus = norm(rooms.v[rRow][rc('Status')]);
+  const oldNote = String(rooms.v[rRow][rc('StatusNote')] || '');
+  const price = rooms.v[rRow][rc('BaseRentTHB')];
+  if (oldStatus === 'RESERVED') return { ok: false, error: `ห้อง ${roomId} ถูกกันไว้ให้ใบจอง (${oldNote}) ต้องแก้ในชีทเอง` };
+
+  const resv = table(MM_V2_RESERVATIONS_SHEET);
+  const vc = n => colEq_(resv.v[0], n);
+  const booked = resv.v.slice(1).filter(r => norm(r[vc('RoomID')]) === roomId && ['CONFIRMED', 'HOLD'].includes(norm(r[vc('Status')])));
+  if (booked.length) return { ok: false, error: `ห้อง ${roomId} มีใบจองอยู่ ${booked.map(r => r[vc('ReservationID')]).join(', ')}` };
+
+  const leases = table('Leases');
+  const lc = n => colEq_(leases.v[0], n);
+  const active = ['ACTIVE', 'NOTICE_GIVEN', 'CHECKOUT_IN_PROGRESS', 'NOTIFY', 'RESERVED', 'OWNER_LOCK', 'OWNER_LOCKED'];
+  let lastRow = -1;
+  for (let i = 1; i < leases.v.length; i++) {
+    const r = leases.v[i];
+    if (norm(r[lc('RoomID')]) !== roomId) continue;
+    if (active.includes(norm(r[lc('Status')])) && !r[lc('ActualMoveOutDate')]) {
+      return { ok: false, error: `ห้อง ${roomId} ยังมีผู้เช่า (${r[lc('LeaseID')]} ${r[lc('Status')]})` };
+    }
+    lastRow = i;
+  }
+  const leaseId = lastRow > 0 ? String(leases.v[lastRow][lc('LeaseID')]) : '';
+  const oldAvailableFrom = lastRow > 0 ? _sheetDateToIso_(leases.v[lastRow][lc('AvailableFrom')], tz) : '';
+  if (future && lastRow < 0) return { ok: false, error: `ห้อง ${roomId} ไม่มีสัญญาเก่าให้ตั้งวันว่างล่วงหน้า สั่งเปิดตั้งแต่วันนี้ได้` };
+
+  const plan = { ok: true, roomId, price, oldStatus, oldNote, leaseId, oldAvailableFrom, date: dateText, future };
+  if (body.dryRun) return plan;
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    if (lastRow > 0) {
+      const cell = leases.sh.getRange(lastRow + 1, lc('AvailableFrom') + 1);
+      cell.setValue(dateText);
+      cell.setNumberFormat('yyyy-mm-dd');
+    }
+    rooms.sh.getRange(rRow + 1, rc('Status') + 1).setValue('');
+    rooms.sh.getRange(rRow + 1, rc('StatusNote') + 1).setValue(
+      `เปิดโดยคุณมา (Jarvis) ${today} ว่าง ${dateText}` + (oldStatus ? ` · เดิม ${oldStatus} ${oldNote}` : ''));
+    SpreadsheetApp.flush();
+    return plan;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function _jarvisCheckin_(body) {
+  if (!_jarvisKeyOk_(body)) return { ok: false, error: 'forbidden' };
 
   const roomId = String(body.roomId || '').trim().toUpperCase();
   const dateText = String(body.date || '').trim();
