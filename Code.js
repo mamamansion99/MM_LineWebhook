@@ -877,6 +877,18 @@ function handleCheckinPickerPostback_(event) {
     return true;
   }
 
+  // วันหยุดเจ้าหน้าที่ดูแลตึก (A=อาทิตย์ B=เสาร์) ไม่รับนัด — เจ้าของสั่ง 3 ธ.ค. 2026 (กฎเดียวกับนัดย้ายออก/เซ็นต่อสัญญา)
+  const offDay = _checkinOffDay_(roomId, selected);
+  if (offDay) {
+    pushUserText(
+      `ขออภัยค่ะ ตึก ${offDay.building} ไม่รับเช็คอินวัน${offDay.dayName} (วันหยุดเจ้าหน้าที่ดูแลตึก)\n` +
+      `วันที่เลือก: ${_thaiDate_(selected)} ${chosenTimeText} น.\n` +
+      'รบกวนเลือกวันอื่นค่ะ 🙏'
+    );
+    if (userId) sendCheckinPickerToUser(userId, roomId);
+    return true;
+  }
+
   const dateOnly = new Date(selected.getFullYear(), selected.getMonth(), selected.getDate());
   const dateText = Utilities.formatDate(selected, CHECKIN_PICKER_TIMEZONE, 'yyyy-MM-dd');
   const timeText = Utilities.formatDate(selected, CHECKIN_PICKER_TIMEZONE, 'HH:mm');
@@ -1470,6 +1482,16 @@ function _timeToSheetValue_(timeText) {
 function _thaiDate_(date) {
   if (!(date instanceof Date)) return '';
   return Utilities.formatDate(date, CHECKIN_PICKER_TIMEZONE, 'dd MMM yyyy');
+}
+
+// วันหยุดผู้ดูแลตึก: A=อาทิตย์ (พี่ก้อย) B=เสาร์ (พี่ยุ) — คืน null ถ้าไม่ใช่วันหยุด
+const CHECKIN_OFF_DAY_ = { A: 7, B: 6 }; // ISO day: 6=เสาร์ 7=อาทิตย์
+function _checkinOffDay_(roomId, date) {
+  const b = String(roomId || '').trim().charAt(0).toUpperCase();
+  const off = CHECKIN_OFF_DAY_[b];
+  if (!off || !(date instanceof Date)) return null;
+  const dow = Number(Utilities.formatDate(date, CHECKIN_PICKER_TIMEZONE, 'u'));
+  return dow === off ? { building: b, dayName: off === 7 ? 'อาทิตย์' : 'เสาร์' } : null;
 }
 
 function handleCheckinPickerTextCommand_(event) {
