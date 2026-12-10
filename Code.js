@@ -982,7 +982,9 @@ function _applyCheckinPick_(ctx) {
       `💰 คิดค่าเช่าตั้งแต่ ${_isoToThai_(gate.rentStart)}${later ? ' (วันเดิม เพราะเลื่อนช้าลง)' : ''}`
     ].join('\n'));
   }
+  const caretaker = CHECKIN_CARETAKER_[String(roomId || '').trim().charAt(0).toUpperCase()];
   pushUserText([
+    ...(caretaker ? [`📞 วันเช็คอิน เมื่อมาถึงหอแล้ว กรุณาโทรหาเจ้าหน้าที่ดูแลตึก ${caretaker.building} ${caretaker.name} ${caretaker.phone} ค่ะ`, ''] : []),
     'หมายเหตุ: หากมาถึงหลังเวลา 18:00 น. ทางหอขออนุญาตเก็บค่าบริการนอกเวลาทำการของเจ้าหน้าที่ 100 บาทค่ะ',
     '',
     'เราเข้าใจว่าบางครั้งอาจมีเหตุสุดวิสัยจริงๆ แต่เนื่องจากเป็นช่วงนอกเวลาทำการของเจ้าหน้าที่ จึงจำเป็นต้องมีค่าบริการส่วนนี้ค่ะ 🙏'
@@ -1636,6 +1638,12 @@ function _thaiDate_(date) {
   if (!(date instanceof Date)) return '';
   return Utilities.formatDate(date, CHECKIN_PICKER_TIMEZONE, 'dd MMM yyyy');
 }
+
+// ผู้ดูแลตึกที่ผู้เช่าโทรหาเมื่อมาถึงหอ (เจ้าของสั่ง 10 ธ.ค. 69) — เบอร์เดียวกับ _Config_Renewal
+const CHECKIN_CARETAKER_ = {
+  A: { building: 'A', name: 'พี่ก้อย', phone: '080-649-0441 หรือ 092-284-4122' },
+  B: { building: 'B', name: 'พี่ยุ', phone: '083-742-0760' }
+};
 
 // วันหยุดผู้ดูแลตึก: A=อาทิตย์ (พี่ก้อย) B=เสาร์ (พี่ยุ) — คืน null ถ้าไม่ใช่วันหยุด
 const CHECKIN_OFF_DAY_ = { A: 7, B: 6 }; // ISO day: 6=เสาร์ 7=อาทิตย์
