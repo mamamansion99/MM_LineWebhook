@@ -1305,8 +1305,7 @@ function _checkinRentNotice_(roomId, lineUserId) {
     if ([changeRoom, changeId, result, from, to, start].includes(-1)) return { ok: false };
     const accepted = changes.slice(1).filter(row => norm(row[changeRoom]) === room &&
       bookingKey(row[changeId]) === reservationId && ['CHANGED', 'OWNER_CHANGE'].includes(norm(row[result])));
-    const today = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM-dd');
-    if (!accepted.length) return { ok: true, change: null, lines: _checkinAmountLines_(ss, room, moveIn, today) };
+    if (!accepted.length) return { ok: true, change: null };
     if (accepted.length !== 1) return { ok: false };
     const row = accepted[0];
     const fromDate = isoDate(row[from]);
@@ -1314,51 +1313,10 @@ function _checkinRentNotice_(roomId, lineUserId) {
     const rentStart = isoDate(row[start]);
     if (!fromDate || toDate !== moveIn || fromDate === toDate ||
         rentStart !== (fromDate < toDate ? fromDate : toDate)) return { ok: false };
-    return { ok: true, change: { moveIn, rentStart }, lines: _checkinAmountLines_(ss, room, rentStart, today) };
+    return { ok: true, change: { moveIn, rentStart } };
   } catch (err) {
     console.warn('_checkinRentNotice_: lookup failed');
     return { ok: false };
-  }
-}
-
-// ยอดที่ควรเก็บตอนเช็คอิน (เจ้าของสั่ง 16 ธ.ค. 69): ประกัน + ค่าเช่ารายวันถึงสิ้นเดือน
-// เข้าตั้งแต่วันที่ 20 เก็บค่าเช่าเดือนหน้าด้วย แล้วบิลเดือนหน้าคิดแค่ค่าน้ำค่าไฟ
-// ค่าเช่าต่อเดือน = Rooms.BaseRentTHB + ค่าส่วนกลาง 200 · ไม่รวมค่าจอดรถ/เช่ากุญแจ
-const CHECKIN_DEPOSIT_ = 4000;
-const CHECKIN_COMMON_FEE_ = 200;
-const CHECKIN_NEXT_MONTH_FROM_DAY_ = 20;
-function _checkinAmountLines_(ss, room, rentStart, today) {
-  try {
-    const values = ss.getSheetByName('Rooms').getDataRange().getValues();
-    const roomCol = colEq_(values[0], 'RoomID');
-    const rentCol = colEq_(values[0], 'BaseRentTHB');
-    if (roomCol < 0 || rentCol < 0) return [];
-    const found = values.slice(1).find(r => String(r[roomCol] || '').trim().toUpperCase() === room);
-    const base = Number(String(found ? found[rentCol] : '').replace(/,/g, ''));
-    if (!(base > 0) || !/^\d{4}-\d{2}-\d{2}$/.test(rentStart)) return [];
-    const monthly = base + CHECKIN_COMMON_FEE_;
-    const [y, m, d] = rentStart.split('-').map(Number);
-    const dim = new Date(Date.UTC(y, m, 0)).getUTCDate();
-    const days = dim - d + 1;
-    const prorate = Math.round(monthly * days / dim);
-    // วันเข้าจริงคือวันที่เริ่มเช็คอิน ถ้าอยู่เดือนเดียวกับวันเริ่มค่าเช่า
-    const arrival = today.slice(0, 7) === rentStart.slice(0, 7) ? Number(today.slice(8)) : d;
-    const next = arrival >= CHECKIN_NEXT_MONTH_FROM_DAY_;
-    const th = (n) => Number(n).toLocaleString('en-US');
-    const monthTh = (mm) => ['ม.ค.','ก.พ.','มี.ค.','เม.ย.','พ.ค.','มิ.ย.','ก.ค.','ส.ค.','ก.ย.','ต.ค.','พ.ย.','ธ.ค.'][(mm + 11) % 12];
-    const nextMonth = monthTh(m + 1);
-    const total = CHECKIN_DEPOSIT_ + prorate + (next ? monthly : 0);
-    return [
-      '🧮 ยอดที่ควรเก็บ (ค่าห้อง ' + th(base) + ' + ส่วนกลาง ' + CHECKIN_COMMON_FEE_ + ')',
-      '• ประกัน ' + th(CHECKIN_DEPOSIT_),
-      '• ค่าเช่า ' + d + '–' + dim + ' ' + monthTh(m) + ' ' + days + ' วัน ' + th(prorate),
-      next ? '• ค่าเช่า ' + nextMonth + ' ' + th(monthly) + ' (เข้าตั้งแต่วันที่ ' + CHECKIN_NEXT_MONTH_FROM_DAY_ + ' เก็บล่วงหน้า บิล ' + nextMonth + ' เหลือแค่ค่าน้ำค่าไฟ)'
-        : '• บิล ' + nextMonth + ' คิดค่าเช่าเต็มเดือนตามปกติ',
-      'รวม ' + th(total) + ' บาท (ยังไม่รวมค่าจอดรถ/เช่ากุญแจ)'
-    ];
-  } catch (err) {
-    console.warn('_checkinAmountLines_: failed');
-    return [];
   }
 }
 
