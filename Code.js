@@ -81,8 +81,10 @@ const OCCUPIED_STATUS_KEYWORDS = ['reserved','occupied','จอง','soon','chec
 // - ทุกครั้งที่เปลี่ยน/ถูกปฏิเสธ ลงแท็บ Checkin_Changes ใน MM_V2 และแจ้งกลุ่มเจ้าหน้าที่
 const CHECKIN_CHANGE_MIN_DAYS = 7;
 const CHECKIN_CHANGE_MAX = 1;
-// เปลี่ยนเกินสิทธิ์ = ค่าปรับ (เจ้าของกำหนด 2026-12-17 หลังเคส B111 15→19→กลับ 15) เจ้าหน้าที่เป็นคนยอม/เก็บเอง
-const CHECKIN_CHANGE_EXTRA_FEE = 300;
+// การเปลี่ยนวัน 1 ครั้งที่ให้ทำได้ มีค่าเปลี่ยนวัน 300 บาท เก็บตอนเช็คอิน (เจ้าของกำหนด 2026-12-17 หลังเคส B111 15→19→ขอกลับ 15)
+// คิดเฉพาะที่ลูกค้าเปลี่ยนเองตั้งแต่วันที่กติกาเริ่ม ไม่คิดย้อนหลัง ไม่คิดกับ OWNER_CHANGE
+const CHECKIN_CHANGE_FEE = 300;
+const CHECKIN_CHANGE_FEE_FROM = '2026-12-17';
 const CHECKIN_CHANGE_LOG_SHEET = 'Checkin_Changes';
 const CHECKIN_CHANGE_LOG_HEADERS = ['Timestamp', 'ReservationID', 'RoomID', 'LineUserId', 'FromDate', 'FromTime', 'ToDate', 'ToTime', 'RentStartDate', 'Result', 'Note'];
 const CHECKIN_CHANGE_STAFF_GROUP_ID = 'C355d5b5c8a01d88bf61296b4e10f1575'; // กลุ่ม MM เจ้าหน้าที่
@@ -926,7 +928,6 @@ function _applyCheckinPick_(ctx) {
       `⛔ ห้อง ${roomId} ขอเปลี่ยนวันเช็คอิน แต่ผิดกติกา ระบบไม่ได้เปลี่ยนให้`,
       `ขอ: ${_isoToThai_(state.currentDate)} ${state.currentTime || ''} → ${_isoToThai_(dateText)} ${timeText}`.trim(),
       `เหตุผล: ${gate.note}`,
-      ...(gate.result === 'REJECTED_LIMIT' ? [`💰 เปลี่ยนเกินสิทธิ์ ต้องเก็บค่าปรับ ${CHECKIN_CHANGE_EXTRA_FEE} บาทก่อนเปลี่ยนให้`] : []),
       'ถ้าจะยอมให้เปลี่ยน ให้แก้ Reservations.ConfirmedMoveIn/Time ใน MM_V2 และย้าย event ในปฏิทินเอง'
     ].join('\n'));
     return true;
@@ -976,13 +977,16 @@ function _applyCheckinPick_(ctx) {
         ? `💰 ค่าเช่ายังคิดตั้งแต่ ${_isoToThai_(gate.rentStart)} ตามวันที่ลงไว้ครั้งแรกค่ะ เนื่องจากทางหอได้จัดคิวและเร่งงานแม่บ้านทำความสะอาดเตรียมห้องให้พร้อมแล้ว คุณสามารถเข้าอยู่ช้ากว่านั้นได้ตามวันใหม่ค่ะ`
         : `💰 ค่าเช่าเริ่มคิดตั้งแต่วันใหม่ ${thaiDate} ค่ะ`,
       '',
-      `⚠️ ใช้สิทธิ์เปลี่ยนวันเช็คอินครบ 1 ครั้งแล้ว หากจะเปลี่ยนอีก มีค่าปรับ ${CHECKIN_CHANGE_EXTRA_FEE} บาท กรุณาพิมพ์แจ้งเจ้าหน้าที่ในแชทนี้ค่ะ`
+      `💸 ค่าเปลี่ยนวันเช็คอิน ${CHECKIN_CHANGE_FEE} บาท ชำระพร้อมยอดวันเช็คอินค่ะ`,
+      '',
+      '⚠️ ใช้สิทธิ์เปลี่ยนวันเช็คอินครบ 1 ครั้งแล้ว เปลี่ยนอีกไม่ได้ หากมีเหตุจำเป็นจริง ๆ กรุณาพิมพ์แจ้งเจ้าหน้าที่ในแชทนี้ค่ะ'
     ].join('\n'));
     _logCheckinChange_(state, { roomId, userId, reservationId, toDate: dateText, toTime: timeText, rentStart: gate.rentStart, result: 'CHANGED' });
     _notifyStaffCheckinChange_([
       `🔁 ห้อง ${roomId} เปลี่ยนวันเช็คอิน (ใช้สิทธิ์ 1/1)`,
       `${_isoToThai_(state.currentDate)} ${state.currentTime || ''} → ${thaiDate} ${timeText}`,
-      `💰 คิดค่าเช่าตั้งแต่ ${_isoToThai_(gate.rentStart)}${later ? ' (วันเดิม เพราะเลื่อนช้าลง)' : ''}`
+      `💰 คิดค่าเช่าตั้งแต่ ${_isoToThai_(gate.rentStart)}${later ? ' (วันเดิม เพราะเลื่อนช้าลง)' : ''}`,
+      `💸 เก็บค่าเปลี่ยนวัน ${CHECKIN_CHANGE_FEE} บาท ตอนเช็คอิน`
     ].join('\n'));
   }
   const caretaker = CHECKIN_CARETAKER_[String(roomId || '').trim().charAt(0).toUpperCase()];
@@ -1305,6 +1309,7 @@ function _checkinRentNotice_(roomId, lineUserId) {
     const changes = ss.getSheetByName(CHECKIN_CHANGE_LOG_SHEET).getDataRange().getValues();
     const [changeRoom, changeId, result, from, to, start] =
       ['RoomID', 'ReservationID', 'Result', 'FromDate', 'ToDate', 'RentStartDate'].map(name => colEq_(changes[0], name));
+    const stampCol = colEq_(changes[0], 'Timestamp');
     if ([changeRoom, changeId, result, from, to, start].includes(-1)) return { ok: false };
     const accepted = changes.slice(1).filter(row => norm(row[changeRoom]) === room &&
       bookingKey(row[changeId]) === reservationId && ['CHANGED', 'OWNER_CHANGE'].includes(norm(row[result])));
@@ -1316,7 +1321,9 @@ function _checkinRentNotice_(roomId, lineUserId) {
     const rentStart = isoDate(row[start]);
     if (!fromDate || toDate !== moveIn || fromDate === toDate ||
         rentStart !== (fromDate < toDate ? fromDate : toDate)) return { ok: false };
-    return { ok: true, change: { moveIn, rentStart } };
+    const changedOn = stampCol >= 0 ? _sheetDateToIso_(row[stampCol], tz) : '';
+    const changeFee = norm(row[result]) === 'CHANGED' && changedOn >= CHECKIN_CHANGE_FEE_FROM ? CHECKIN_CHANGE_FEE : 0;
+    return { ok: true, change: { moveIn, rentStart, changeFee } };
   } catch (err) {
     console.warn('_checkinRentNotice_: lookup failed');
     return { ok: false };
@@ -1390,7 +1397,7 @@ function _checkinChangeGate_(state, newDate, newTime, todayOpt) {
       tenantText: [
         `ห้องนี้ใช้สิทธิ์เปลี่ยนวันเช็คอินไปแล้ว (เปลี่ยนได้ ${CHECKIN_CHANGE_MAX} ครั้ง) ระบบจึงยังไม่เปลี่ยนให้ค่ะ`,
         `🗓️ วันเช็คอินยังเป็น ${curThai}${curTime} เหมือนเดิม`,
-        `หากต้องการเปลี่ยนอีกครั้ง มีค่าปรับ ${CHECKIN_CHANGE_EXTRA_FEE} บาท กรุณาพิมพ์แจ้งเจ้าหน้าที่ในแชทนี้ค่ะ 🙏`
+        contact
       ].join('\n')
     };
   }
@@ -1430,7 +1437,7 @@ function _checkinChangeRulesText_(pickedIso, todayOpt) {
   const deadline = _isoAddDays_(pickedIso, -CHECKIN_CHANGE_MIN_DAYS);
   const lines = [
     '📌 เงื่อนไขการเปลี่ยนวันเช็คอิน',
-    `• เปลี่ยนวันได้ ${CHECKIN_CHANGE_MAX} ครั้ง โดยกดเลือกใหม่จากปุ่มเดิม ครั้งต่อไปมีค่าปรับ ${CHECKIN_CHANGE_EXTRA_FEE} บาท`,
+    `• เปลี่ยนวันได้ ${CHECKIN_CHANGE_MAX} ครั้งเท่านั้น มีค่าเปลี่ยนวัน ${CHECKIN_CHANGE_FEE} บาท (ชำระตอนเช็คอิน) โดยกดเลือกใหม่จากปุ่มเดิม`,
     `• ต้องเปลี่ยนก่อนวันเช็คอินอย่างน้อย ${CHECKIN_CHANGE_MIN_DAYS} วัน และวันใหม่ต้องห่างจากวันที่เปลี่ยนอย่างน้อย ${CHECKIN_CHANGE_MIN_DAYS} วัน`,
     `• หากเลื่อนให้ช้าลง ค่าเช่ายังคิดตั้งแต่ ${_isoToThai_(pickedIso)} ตามที่เลือกไว้ เพราะทางหอจัดคิวแม่บ้านเตรียมห้องให้ตามวันนี้`,
     `• ภายใน ${CHECKIN_CHANGE_MIN_DAYS} วันก่อนเข้าอยู่ เปลี่ยนวันผ่านระบบไม่ได้ (เปลี่ยนเฉพาะเวลาในวันเดิมได้)`
